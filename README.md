@@ -59,6 +59,12 @@ A helm chart is provided in the repository for the runner (in the `chart`
 directory). The main values in this chart that should be set are `gitlab.url` to
 set the gitlab url and `gitlab.token` to set the gitlab token.
 
+To enable artifact uploads, set `artifactUpload.baseUrl` (and optionally
+`artifactUpload.port` and `artifactUpload.service.type`). This exposes the
+upload port through a Service; make it reachable at `baseUrl` either by
+setting `artifactUpload.ingress.enabled` (and the `hosts`/`tls`/`className`
+values under it) or with a LoadBalancer service type.
+
 # Runner Usage
 
 The runner is used with normal gitlab runner jobs in the same way as other
@@ -72,6 +78,16 @@ inside a shell they're directly executed by the runner itself.
 
 These variables will typically be set as (masked) CI variables, but they could
 also be provided directly in the job.
+
+The runner also supports the following environment variables, set on the
+runner itself, to enable LAVA jobs to upload artifact files back to it (see
+[Runner artifacts](#runner-artifacts)):
+
+* `LAVA_ARTIFACT_UPLOAD_BASE_URL`: The externally reachable base URL of the
+  runner's upload endpoint (e.g. `https://my-runner-host:8443/artifacts`).
+  Uploads are disabled unless this is set.
+* `LAVA_ARTIFACT_UPLOAD_LISTEN_ADDR` (optional): The local address the
+  upload server binds to. Defaults to `0.0.0.0:8443`.
 
 ## Accessing GitLab CI job variables inside LAVA job definition file
 
@@ -106,6 +122,28 @@ incomplete state.
 
 When the gitlab job definition defines artifacts, the log file(s) of the
 submitted or monitor jobs will be uploaded as an artifact by the runner.
+
+When `LAVA_ARTIFACT_UPLOAD_BASE_URL` is set (see
+[Runner variables usage](#runner-variables-usage)), each submitted LAVA job
+also gets its own job-scoped upload URL, exposed as
+`{{ runner.ARTIFACT_UPLOAD_URL }}` inside the LAVA job definition file. A test
+running on the DUT (or dispatcher) can `POST` files (e.g. with `curl -X POST -T`) to this URL
+followed by the relative path/filename under which the artifact should be
+stored (uploads are capped at 1 GB per job), e.g.:
+
+```
+- test:
+    definition:
+      - repository:
+          metadata:
+            ...
+          run:
+            steps:
+              - curl -X POST -T my-large-log.txt "{{ runner.ARTIFACT_UPLOAD_URL }}my-large-log.txt"
+```
+
+These uploaded files are included alongside the log/JUnit output in the
+GitLab job's artifact archive once the LAVA job finishes.
 
 ## Example jobs
 
