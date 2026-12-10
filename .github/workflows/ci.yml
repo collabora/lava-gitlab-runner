@@ -5,6 +5,8 @@ on:
       - "gh-readonly-queue/**"
   pull_request:
   merge_group:
+  release:
+    types: [published]
 
 env:
   REGISTRY: ghcr.io
