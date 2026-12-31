@@ -13,7 +13,7 @@ repository = "https://gitlab.collabora.com/lava/lava-gitlab-runner.git"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 colored = "3"
-gitlab-runner = "0.4.0"
+gitlab-runner = { git = "https://github.com/nuclearcat/gitlab-runner-rs.git", rev = "87cc9c43550a3b2d29f580d66cb9be3783d23875" }
 lava-api = "0.2.2"
 url = "2"
 tokio = "1"
@@ -32,6 +32,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing = "0.1"
 strum = { version = "0.28", features = ["derive"] }
 clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+gitlab-runner-mock = { git = "https://github.com/nuclearcat/gitlab-runner-rs.git", rev = "87cc9c43550a3b2d29f580d66cb9be3783d23875" }
+wiremock = "0.6.5"
+zip = { version = "9", default-features = false }
 
 [build-dependencies]
 vergen-gix = "10"
