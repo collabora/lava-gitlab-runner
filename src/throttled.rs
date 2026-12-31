@@ -270,8 +270,9 @@ impl ThrottledLava {
         &self,
         id: i64,
     ) -> Result<impl Stream<Item = Result<Bytes, job::ResultsError>> + '_, job::ResultsError> {
-        let _permit = self.throttler.acquire("job_results").await;
-        job::job_results_as_junit(&self.inner, id).await
+        let permit = self.throttler.acquire("job_results").await;
+        let stream = job::job_results_as_junit(&self.inner, id).await?;
+        Ok(Throttled::new(stream, permit))
     }
 
     pub async fn test_cases(&self, job_id: i64) -> Throttled<'_, Paginator<TestCase>> {

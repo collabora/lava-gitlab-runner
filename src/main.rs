@@ -11,15 +11,11 @@ use colored::{Color, Colorize};
 use futures::stream::{Stream, TryStreamExt};
 use futures::{AsyncRead, AsyncReadExt, FutureExt, StreamExt};
 use gitlab_runner::job::Job;
-use gitlab_runner::{
-    CancellableJobHandler, FailureReason, JobError, JobResult, Phase, UploadableFile,
-};
+use gitlab_runner::{CancellableJobHandler, JobResult, Phase, UploadableFile};
 use gitlab_runner::{GitlabLayer, RunnerBuilder, outputln};
 use handlebars::Handlebars;
 use lava_api::job::Health;
 use lava_api::joblog::{JobLogError, JobLogLevel, JobLogMsg};
-use lava_api::paginator::PaginationError;
-use lava_api::test::{ErrorType, PassFail, TestCase};
 use lava_api::{Lava, job};
 use masker::Masker;
 use rand::random;
@@ -33,190 +29,18 @@ use tracing_subscriber::filter;
 use tracing_subscriber::prelude::*;
 use url::Url;
 
+mod failure;
+use failure::{Diagnostic, LavaFailure, collect_diagnostic, failure_summary};
+
+#[cfg(test)]
+mod tests;
+
 mod throttled;
 use throttled::{ThrottledLava, Throttler};
 
 const MASK_PATTERN: &str = "[MASKED]";
-/// How many failed test cases to name in a failure summary
-const MAX_LISTED_FAILURES: usize = 10;
 const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often in a row a failed request for test results is repeated
-const MAX_PAGE_RETRIES: u32 = 3;
-/// Wait before repeating a failed request for test results, multiplied by the attempt number
 const PAGE_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// Length limits, in characters, for text supplied by LAVA in a failure summary
-const MAX_TEXT_CHARS: usize = 500;
-const MAX_NAME_CHARS: usize = 100;
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct FailureList {
-    total: usize,
-    names: Vec<String>,
-}
-
-impl FailureList {
-    fn record(&mut self, name: impl FnOnce() -> String) {
-        self.total += 1;
-        if self.names.len() < MAX_LISTED_FAILURES {
-            self.names.push(name());
-        }
-    }
-}
-
-/// What the LAVA test results say about why a job failed
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Diagnostic {
-    /// Error type of the `lava/job` result, which LAVA records for a job that didn't complete
-    error_type: Option<ErrorType>,
-    /// Error message of the `lava/job` result
-    error_msg: Option<String>,
-    /// Failed test cases as `definition/case`, in the order LAVA reports them
-    failed: FailureList,
-    /// Failed results LAVA recorded for its own actions, which mostly repeat the error above
-    failed_actions: FailureList,
-}
-
-/// In priority order for a monitor-file containing several failed LAVA jobs.
-/// The minimum is independent of job ordering and polling batches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LavaFailure {
-    Test,
-    InvalidJob,
-    Unknown,
-    Infrastructure,
-    Runner,
-}
-
-impl LavaFailure {
-    fn from_diagnostic(diagnostic: &Diagnostic, complete: bool) -> Self {
-        if diagnostic.failed.total > 0 {
-            return Self::Test;
-        }
-        match diagnostic.error_type {
-            Some(ErrorType::Test) => Self::Test,
-            Some(ErrorType::Job) => Self::InvalidJob,
-            Some(ErrorType::Infrastructure) if complete => Self::Infrastructure,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-impl From<LavaFailure> for JobError {
-    fn from(failure: LavaFailure) -> Self {
-        let (reason, code) = match failure {
-            LavaFailure::Test => (Some(FailureReason::ScriptFailure), 1),
-            LavaFailure::InvalidJob => (Some(FailureReason::ScriptFailure), 2),
-            LavaFailure::Infrastructure => (None, 3),
-            LavaFailure::Runner => (Some(FailureReason::RunnerSystemFailure), 4),
-            LavaFailure::Unknown => return JobError::default(),
-        };
-        Self {
-            reason,
-            exit_code: Some(code),
-        }
-    }
-}
-
-/// Put text supplied by LAVA on one line and drop control characters
-///
-/// Error messages can be multi-line (tracebacks, bootloader output) and would otherwise break the
-/// one line per fact layout of the failure summary and its styling.
-fn single_line(text: &str) -> String {
-    text.split_whitespace()
-        .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Cut text to at most `max_chars` characters, marking the cut
-fn truncate(text: String, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
-    }
-}
-
-/// Make text supplied by LAVA fit for the failure summary: masked, on one line, of limited length
-///
-/// Masking is done on both sides of `single_line`: before, for a secret that itself contains
-/// what `single_line` rewrites, and after, as joining lines and dropping control characters can
-/// put a secret together that wasn't in the text as LAVA sent it. The text is cut last, a secret
-/// cut in half would no longer be masked.
-fn lava_text(text: &str, max_chars: usize, mask: &impl Fn(&str) -> String) -> String {
-    truncate(mask(&single_line(&mask(text))), max_chars)
-}
-
-/// Describe a failed LAVA job in a few lines for the end of the GitLab job log
-///
-/// `mask` is applied to everything LAVA supplied. The job id and URL are ours and are printed
-/// as everywhere else in the log.
-fn failure_summary(
-    id: i64,
-    url: &Url,
-    health: Health,
-    failure_comment: Option<&str>,
-    diagnostic: Option<&Diagnostic>,
-    mask: impl Fn(&str) -> String,
-) -> Vec<String> {
-    let text = |text: &str| Some(lava_text(text, MAX_TEXT_CHARS, &mask)).filter(|t| !t.is_empty());
-    let comment = failure_comment.and_then(text);
-    // LAVA has an error type "None", which says as little as a missing one.
-    let error_type = diagnostic
-        .and_then(|d| d.error_type)
-        .filter(|error_type| *error_type != ErrorType::None);
-    let error = diagnostic.and_then(|d| d.error_msg.as_deref().and_then(text));
-    // LAVA's own actions are only worth naming when nothing else explains the failure.
-    let failed = match diagnostic {
-        Some(d) if d.failed.total > 0 => Some(&d.failed),
-        Some(d) if error.is_none() && d.failed_actions.total > 0 => Some(&d.failed_actions),
-        _ => None,
-    };
-
-    let mut lines = Vec::new();
-    match (error_type, error, comment) {
-        (Some(error_type), Some(msg), _) => {
-            lines.push(format!("LAVA job {id} [{error_type}]: {msg}"))
-        }
-        (None, Some(msg), _) => lines.push(format!("LAVA job {id}: {msg}")),
-        // An error type without a message still says more than the health does.
-        (Some(error_type), None, Some(comment)) => {
-            lines.push(format!("LAVA job {id} [{error_type}]: {comment}"))
-        }
-        (Some(error_type), None, None) => lines.push(format!(
-            "LAVA job {id} [{error_type}]: finished with health {health}"
-        )),
-        (None, None, Some(comment)) => lines.push(format!("LAVA job {id} [{health}]: {comment}")),
-        // A complete job is only reported here because its test results weren't all passes;
-        // naming just the health would read as a success.
-        (None, None, None) if failed.is_none() && health == Health::Complete => lines.push(
-            format!("LAVA job {id} completed, but not all of its tests passed"),
-        ),
-        (None, None, None) if failed.is_none() => {
-            lines.push(format!("LAVA job {id} finished with health {health}"))
-        }
-        (None, None, None) => {}
-    }
-    if let Some(failed) = failed {
-        let mut names = failed
-            .names
-            .iter()
-            .map(|name| lava_text(name, MAX_NAME_CHARS, &mask))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let omitted = failed.total - failed.names.len();
-        if omitted > 0 {
-            names.push_str(&format!(" and {omitted} more"));
-        }
-        lines.push(format!(
-            "LAVA job {id}: {} failed test case{}: {names}",
-            failed.total,
-            if failed.total == 1 { "" } else { "s" },
-        ));
-    }
-    lines.push(format!("See {url}"));
-    lines
-}
 
 #[derive(Debug, Clone)]
 struct MonitorTimeout {
@@ -424,87 +248,19 @@ fn color_for_level(lvl: &JobLogLevel) -> Color {
     }
 }
 
-/// Whether repeating a failed request for test results can help
-///
-/// It can't for a reply that doesn't decode or that the server refuses for good, and the
-/// paginator ends after a next page link it can't parse.
-fn is_transient(error: &PaginationError) -> bool {
-    match error {
-        PaginationError::ReqWest(e) => {
-            !e.is_decode() && !e.status().is_some_and(|status| status.is_client_error())
-        }
-        PaginationError::ParseNextError(_) => false,
-        _ => true,
-    }
-}
-
-/// Collect the reason LAVA recorded for a failed job from its test results
-///
-/// Test cases that failed and those with an unknown result are collected: LAVA's JUnit output,
-/// which decides whether a complete job passed, counts the latter as errors.
-///
-/// The results are added to `diagnostic` as they arrive, so that whatever was seen before an
-/// error, or before the caller gave up waiting, is still available.
-///
-/// The paginator repeats the request for a page that failed when it is polled again. That is
-/// done up to `MAX_PAGE_RETRIES` times in a row for errors that can be temporary, waiting
-/// `retry_delay` times the attempt number in between: LAVA records the `lava/job` result last,
-/// so giving up on an earlier page loses the error message.
-///
-/// TODO: this reads every test case of the job, passes included, one request per page, because
-/// lava-api can't filter test cases. For a job with very many results the error message may not
-/// be reached within the caller's timeout. Query the `lava/job` result and the failed cases
-/// directly once lava-api allows it. lava-api also decodes a page as a whole, so one result it
-/// can't decode (an error type it doesn't know, say) ends the collection.
-async fn collect_diagnostic<S>(
-    mut cases: S,
-    diagnostic: &mut Diagnostic,
-    retry_delay: Duration,
-) -> Result<(), PaginationError>
-where
-    S: Stream<Item = Result<TestCase, PaginationError>> + Unpin,
-{
-    let mut retries = 0;
-    loop {
-        let case = match cases.next().await {
-            None => return Ok(()),
-            Some(Ok(case)) => {
-                retries = 0;
-                case
-            }
-            Some(Err(e)) if retries < MAX_PAGE_RETRIES && is_transient(&e) => {
-                retries += 1;
-                debug!("retry {} of getting test results: {:?}", retries, e);
-                sleep(retry_delay * retries).await;
-                continue;
-            }
-            Some(Err(e)) => return Err(e),
-        };
-        let note = match case.result {
-            PassFail::Fail => "",
-            PassFail::Unknown => " (unknown result)",
-            PassFail::Pass | PassFail::Skip => continue,
-        };
-        match case.metadata {
-            Some(metadata) if metadata.definition == "lava" && case.name == "job" => {
-                diagnostic.error_type = metadata.error_type;
-                diagnostic.error_msg = metadata.error_msg;
-            }
-            Some(metadata) if metadata.definition == "lava" => diagnostic
-                .failed_actions
-                .record(|| format!("lava/{}{note}", case.name)),
-            Some(metadata) => diagnostic
-                .failed
-                .record(|| format!("{}/{}{note}", metadata.definition, case.name)),
-            None => diagnostic.failed.record(|| format!("{}{note}", case.name)),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum JobCancelBehaviour {
     CancelLava,
     LeaveRunning,
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    /// Follow the first job's log, but wait for every submitted ID.
+    Submit {
+        log_id: i64,
+    },
+    MonitorFile,
 }
 
 struct AvailableArtifactStore {
@@ -669,7 +425,7 @@ impl Run {
                 Err(e) => {
                     outputln!(
                         "Failed to get artifact from {}: {}",
-                        d.name(),
+                        self.mask_variables(d.name()),
                         self.mask_variables(&e.to_string())
                     );
                     missing = LavaFailure::Runner;
@@ -687,32 +443,37 @@ impl Run {
                 return match data {
                     Ok(data) => Ok(data),
                     Err(e) => {
-                        outputln!("Failed to read file from artifact: {}", e);
+                        outputln!(
+                            "Failed to read file from artifact: {}",
+                            self.mask_variables(&e.to_string())
+                        );
                         Err(LavaFailure::Runner)
                     }
                 };
             }
         }
-        outputln!("{} not found in artifacts", filename);
+        outputln!("{} not found in artifacts", self.mask_variables(filename));
         Err(missing)
     }
 
-    fn url_for_id(&self, id: i64) -> Url {
-        let mut url = self.url.clone();
-        url.path_segments_mut()
-            .unwrap()
-            .push("scheduler")
-            .push("job")
-            .push(&id.to_string());
-        url
+    fn url_for_id(&self, id: i64) -> String {
+        // Resolve relative to the same base as lava-api and keep credentials out of the trace.
+        let path = format!("scheduler/job/{id}");
+        if self
+            .job
+            .variable("LAVA_URL")
+            .is_some_and(|url| url.masked())
+        {
+            return format!("{MASK_PATTERN}/{path}");
+        }
+        let mut url = self.url.join(&path).expect("valid LAVA base URL");
+        let _ = url.set_password(None);
+        let _ = url.set_username("");
+        self.mask_variables(url.as_str())
     }
 
     async fn submit_definition(&self, definition: &str) -> Result<Vec<i64>, LavaFailure> {
         match self.lava.submit_job(definition).await {
-            Ok(ids) if ids.is_empty() => {
-                outputln!("LAVA accepted the submission but returned no job IDs");
-                Err(LavaFailure::Unknown)
-            }
             Ok(ids) => {
                 for i in &ids {
                     outputln!("Scheduled job: {}", self.url_for_id(*i));
@@ -726,9 +487,9 @@ impl Run {
                 );
                 Err(match e {
                     job::SubmissionError::InvalidJob(_) => LavaFailure::InvalidJob,
-                    job::SubmissionError::Request(e) if e.is_connect() => LavaFailure::Runner,
+                    job::SubmissionError::Request(e) if e.is_connect() => LavaFailure::Dependency,
                     job::SubmissionError::UnexpectedReply(status) if status.is_server_error() => {
-                        LavaFailure::Runner
+                        LavaFailure::Dependency
                     }
                     _ => LavaFailure::Unknown,
                 })
@@ -841,10 +602,12 @@ impl Run {
         match self.cancel_behaviour.unwrap_or(default_behaviour) {
             JobCancelBehaviour::CancelLava => {
                 info!("Cancelling LAVA job {}", job_id);
-                self.lava.cancel_job(job_id).await
+                self.lava.cancel_job(job_id).await?;
+                outputln!("Cancelled LAVA job {}", job_id);
+                Ok(())
             }
             JobCancelBehaviour::LeaveRunning => {
-                info!("Not cancelling LAVA job {}, leaving it running", job_id);
+                outputln!("Leaving LAVA job {} running", job_id);
                 Ok(())
             }
         }
@@ -902,7 +665,7 @@ impl Run {
 
         let url = self.url_for_id(id);
         let mask = |text: &str| self.mask_variables(text);
-        for line in failure_summary(id, &url, health, failure_comment, Some(&diagnostic), mask) {
+        for line in failure_summary(id, &url, health, failure_comment, &diagnostic, mask) {
             outputln!("{}", line.bright_red().bold());
         }
         LavaFailure::from_diagnostic(&diagnostic, complete)
@@ -916,13 +679,18 @@ impl Run {
         cancel_token: &CancellationToken,
     ) -> Result<(), LavaFailure> {
         if health == Health::Complete {
-            match self.all_tests_passed(id).await {
+            let Some(result) = cancel_token
+                .run_until_cancelled(self.all_tests_passed(id))
+                .await
+            else {
+                return Ok(());
+            };
+            match result {
                 Ok(true) => {
                     outputln!("{} successfully finished", self.url_for_id(id));
                     return Ok(());
                 }
                 Ok(false) => {
-                    outputln!("Job completed with errors");
                     self.report_failure(id, health, comment, cancel_token).await;
                     return Err(LavaFailure::Test);
                 }
@@ -932,7 +700,6 @@ impl Run {
                 }
             }
         }
-        outputln!("Job didn't complete correctly");
         Err(self.report_failure(id, health, comment, cancel_token).await)
     }
 
@@ -940,18 +707,26 @@ impl Run {
         &self,
         mut ids: HashSet<i64>,
         cancel_token: &CancellationToken,
-        cancel_behaviour: JobCancelBehaviour,
-    ) -> JobResult {
+        command: Command,
+    ) -> Result<(), LavaFailure> {
+        let cancel_behaviour = match command {
+            Command::Submit { .. } => JobCancelBehaviour::CancelLava,
+            Command::MonitorFile => JobCancelBehaviour::LeaveRunning,
+        };
+        let mut offset = 0;
         let mut running = HashSet::new();
         let mut failure: Option<LavaFailure> = None;
         let mut timeout = MonitorTimeout::new(Duration::from_secs(30), Duration::from_secs(600));
         while !ids.is_empty() {
+            let cancelling = cancel_token.is_cancelled();
             let mut builder = self.lava.jobs().await;
             for id in &ids {
                 builder = builder.id(*id);
             }
 
             let mut jobs = builder.query();
+            let mut seen = HashSet::new();
+            let mut complete = true;
             let mut finished = Vec::new();
             let mut to_cancel = Vec::new();
             while let Some(job) = jobs.next().await {
@@ -965,12 +740,15 @@ impl Run {
                             "Failed to check status: {}",
                             self.mask_variables(&e.to_string())
                         );
+                        complete = false;
                         break;
                     }
                 };
-                if job.state == job::State::Running && !running.contains(&job.id) {
+                if !ids.contains(&job.id) || !seen.insert(job.id) {
+                    continue;
+                }
+                if job.state == job::State::Running && running.insert(job.id) {
                     outputln!("{} is running", self.url_for_id(job.id));
-                    running.insert(job.id);
                 }
                 if job.state == job::State::Finished {
                     ids.remove(&job.id);
@@ -988,17 +766,40 @@ impl Run {
             // holding two permits at once can deadlock.
             drop(jobs);
 
+            // Only a complete query tells us that a requested ID is missing.
+            if complete {
+                ids.retain(|id| {
+                    if seen.contains(id) {
+                        return true;
+                    }
+                    outputln!("LAVA did not return job {}", id);
+                    failure = failure.into_iter().chain([LavaFailure::Unknown]).min();
+                    false
+                });
+            }
+
             // Cancelling goes first, it shouldn't have to wait for the failure reports.
             for id in to_cancel {
                 match self.cancel_job(cancel_behaviour, id).await {
                     Ok(_) => {
-                        outputln!("Cancelled LAVA job {}", id);
                         ids.remove(&id);
                     }
                     Err(e) => {
-                        outputln!("Error cancelling LAVA job {}: {}", id, e);
+                        outputln!(
+                            "Error cancelling LAVA job {}: {}",
+                            id,
+                            self.mask_variables(&e.to_string())
+                        );
                     }
                 }
+            }
+
+            if let Command::Submit { log_id } = command
+                && seen.contains(&log_id)
+            {
+                cancel_token
+                    .run_until_cancelled(self.update_log(log_id, &mut offset))
+                    .await;
             }
 
             // Look the failures up concurrently so that many jobs failing at once don't hold up
@@ -1015,12 +816,21 @@ impl Run {
                 .chain(outcomes.into_iter().filter_map(Result::err))
                 .min();
             if !ids.is_empty() {
-                sleep(timeout.next_timeout()).await;
+                let delay = match command {
+                    Command::Submit { .. } => Duration::from_secs(20),
+                    Command::MonitorFile => timeout.next_timeout(),
+                };
+                if cancelling {
+                    // Only back off if we were already cancelling when this poll began.
+                    sleep(delay).await;
+                } else {
+                    cancel_token.run_until_cancelled(sleep(delay)).await;
+                }
             }
         }
 
         match failure {
-            Some(error) => Err(error.into()),
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -1036,7 +846,7 @@ impl Run {
                         "Failed to get job results: {}",
                         self.mask_variables(&e.to_string())
                     );
-                    LavaFailure::Runner
+                    LavaFailure::Dependency
                 })?
                 .map_err(std::io::Error::other),
         )
@@ -1048,7 +858,7 @@ impl Run {
                 "Failed to get job results: {}",
                 self.mask_variables(&e.to_string())
             );
-            LavaFailure::Runner
+            LavaFailure::Dependency
         })?;
 
         let ts = junit_parser::from_reader(bytes.reader()).map_err(|e| {
@@ -1062,81 +872,16 @@ impl Run {
         Ok(ts.errors == 0 && ts.failures == 0)
     }
 
-    async fn get_job(&self, id: i64) -> Result<Option<job::Job>, PaginationError> {
-        let mut jobs = self.lava.jobs().await.id(id).query();
-        jobs.try_next().await
-    }
-
-    async fn follow_job(
-        &self,
-        id: i64,
-        cancel_token: &CancellationToken,
-        cancel_behaviour: JobCancelBehaviour,
-    ) -> JobResult {
-        let mut offset = 0u64;
-        loop {
-            // `get_job` is a separate function in order to limit the
-            // scope of the permit it obtains via the throttled Lava
-            // interface. This is important because within the loop we
-            // will obtain a second permit for access to the logs for
-            // this job. Owning two permits simultaneously can cause
-            // deadlocks in this version of the throttling API.
-            match self.get_job(id).await {
-                Ok(Some(job)) => {
-                    match job.state {
-                        job::State::Running => self.update_log(id, &mut offset).await,
-                        job::State::Finished => {
-                            /* Get the final part of the log if any */
-                            self.update_log(id, &mut offset).await;
-
-                            return self
-                                .finished_job(
-                                    id,
-                                    job.health,
-                                    job.failure_comment.as_deref(),
-                                    cancel_token,
-                                )
-                                .await
-                                .map_err(JobError::from);
-                        }
-                        _ => (),
-                    }
-                    self.update_log(id, &mut offset).await;
-                    if cancel_token.is_cancelled() {
-                        match job.state {
-                            job::State::Finished | job::State::Canceling => {}
-                            _ => match self.cancel_job(cancel_behaviour, id).await {
-                                Ok(_) => {
-                                    outputln!("Cancelled LAVA job {}", id);
-                                    return Ok(());
-                                }
-                                Err(e) => {
-                                    outputln!("Error cancelling LAVA job {}: {}", id, e);
-                                }
-                            },
-                        }
-                    }
-                }
-                Ok(None) => {
-                    outputln!("Lava doesn't know about our job?");
-                    return Err(LavaFailure::Unknown.into());
-                }
-                Err(e) => {
-                    outputln!("Failed to check status: {:?}", e);
-                }
-            }
-
-            sleep(Duration::from_secs(20)).await;
-        }
-    }
-
     fn transform(&self, definition: String) -> Result<String, ()> {
         let mut handlebars = Handlebars::new();
         handlebars.set_strict_mode(true);
         handlebars
             .register_template_string("definition", definition)
             .map_err(|e| {
-                outputln!("Failed to parse template: {}", e);
+                outputln!(
+                    "Failed to parse template: {}",
+                    self.mask_variables(&e.to_string())
+                );
             })?;
 
         let mappings = TransformVariables {
@@ -1147,76 +892,73 @@ impl Run {
                 .collect(),
         };
         handlebars.render("definition", &mappings).map_err(|e| {
-            outputln!("Failed to substitute in template: {}", e);
+            outputln!(
+                "Failed to substitute in template: {}",
+                self.mask_variables(&e.to_string())
+            );
         })
     }
 
-    async fn command(&mut self, command: &str, cancel_token: &CancellationToken) -> JobResult {
-        outputln!("> {}", command);
-        let mut p = command.split_whitespace();
-        if let Some(cmd) = p.next() {
-            debug!("command: >{}<", cmd);
-            match cmd {
-                "submit" => {
-                    if let Some(filename) = p.next() {
-                        let data = self.find_file(filename).await?;
-                        let definition = match String::from_utf8(data) {
-                            Ok(data) => {
-                                self.transform(data).map_err(|()| LavaFailure::InvalidJob)?
-                            }
-                            Err(_) => {
-                                outputln!("Job definition is not utf-8");
-                                return Err(LavaFailure::InvalidJob.into());
-                            }
-                        };
-                        let ids = self.submit_definition(&definition).await?;
-                        self.ids.extend(&ids);
-                        self.follow_job(ids[0], cancel_token, JobCancelBehaviour::CancelLava)
-                            .await
-                    } else {
-                        outputln!("Missing file to submit");
-                        Err(LavaFailure::InvalidJob.into())
-                    }
-                }
-                "monitor-file" => {
-                    if let Some(filename) = p.next() {
-                        let data = self.find_file(filename).await?;
-                        let jobs = match serde_json::from_slice::<MonitorJobs>(&data) {
-                            Ok(jobs) if jobs.jobids.is_empty() => {
-                                outputln!("No job ids in json file!");
-                                return Err(LavaFailure::InvalidJob.into());
-                            }
-                            Ok(jobs) => jobs,
-                            Err(e) => {
-                                outputln!("Failed to parse job file: {}", e);
-                                return Err(LavaFailure::InvalidJob.into());
-                            }
-                        };
-                        self.ids.extend(&jobs.jobids);
-                        let mut ids = HashSet::new();
-                        ids.extend(&jobs.jobids);
-
-                        outputln!("Waiting for jobs:");
-                        for id in &ids {
-                            outputln!("\t* {}", self.url_for_id(*id));
-                        }
-                        outputln!("");
-                        self.wait_for_jobs(ids, cancel_token, JobCancelBehaviour::LeaveRunning)
-                            .await
-                    } else {
-                        outputln!("Missing file to submit");
-                        Err(LavaFailure::InvalidJob.into())
-                    }
-                }
-                _ => {
-                    outputln!("Unknown command");
-                    Err(LavaFailure::InvalidJob.into())
-                }
-            }
-        } else {
-            outputln!("empty command");
-            Err(LavaFailure::InvalidJob.into())
+    async fn command(
+        &mut self,
+        command: &str,
+        cancel_token: &CancellationToken,
+    ) -> Result<(), LavaFailure> {
+        outputln!("> {}", self.mask_variables(command));
+        let mut parts = command.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            outputln!("Empty command");
+            return Err(LavaFailure::InvalidJob);
+        };
+        if !matches!(cmd, "submit" | "monitor-file") {
+            outputln!("Unknown command");
+            return Err(LavaFailure::InvalidJob);
         }
+        let Some(filename) = parts.next() else {
+            outputln!("Missing input file for {}", cmd);
+            return Err(LavaFailure::InvalidJob);
+        };
+
+        let Some(data) = cancel_token
+            .run_until_cancelled(self.find_file(filename))
+            .await
+        else {
+            return Ok(());
+        };
+        let data = data?;
+        let (ids, command) = if cmd == "submit" {
+            let data = String::from_utf8(data).map_err(|_| {
+                outputln!("Job definition is not UTF-8");
+                LavaFailure::InvalidJob
+            })?;
+            let definition = self.transform(data).map_err(|()| LavaFailure::InvalidJob)?;
+            let ids = self.submit_definition(&definition).await?;
+            let Some(&log_id) = ids.first() else {
+                outputln!("LAVA accepted the submission but returned no job IDs");
+                return Err(LavaFailure::Unknown);
+            };
+            (ids, Command::Submit { log_id })
+        } else {
+            let jobs = serde_json::from_slice::<MonitorJobs>(&data).map_err(|e| {
+                outputln!(
+                    "Failed to parse job file: {}",
+                    self.mask_variables(&e.to_string())
+                );
+                LavaFailure::InvalidJob
+            })?;
+            if jobs.jobids.is_empty() {
+                outputln!("No job IDs in JSON file");
+                return Err(LavaFailure::InvalidJob);
+            }
+            outputln!("Waiting for jobs:");
+            for id in &jobs.jobids {
+                outputln!("\t* {}", self.url_for_id(*id));
+            }
+            (jobs.jobids, Command::MonitorFile)
+        };
+        self.ids.extend(&ids);
+        self.wait_for_jobs(ids.into_iter().collect(), cancel_token, command)
+            .await
     }
 }
 
@@ -1229,6 +971,9 @@ impl CancellableJobHandler<LavaUploadableFile> for Run {
         cancel_token: &CancellationToken,
     ) -> JobResult {
         for command in script {
+            if cancel_token.is_cancelled() {
+                break;
+            }
             self.command(command, cancel_token).await?;
         }
 
@@ -1253,7 +998,7 @@ static LAVA_MAP: LazyLock<LavaMap> = LazyLock::new(|| Arc::new(Mutex::new(BTreeM
 static MAX_CONCURRENT_REQUESTS: LazyLock<Arc<Mutex<usize>>> =
     LazyLock::new(|| Arc::new(Mutex::new(20)));
 
-async fn new_job(job: Job) -> Result<impl CancellableJobHandler<LavaUploadableFile>, JobError> {
+async fn new_job(job: Job) -> JobResult<Run> {
     info!("Creating new run for job: {}", job.id());
     let lava_url = match job.variable("LAVA_URL") {
         Some(u) => u,
@@ -1271,8 +1016,12 @@ async fn new_job(job: Job) -> Result<impl CancellableJobHandler<LavaUploadableFi
         }
     };
 
-    let url = match lava_url.value().parse() {
-        Ok(u) => u,
+    let url = match lava_url.value().parse::<Url>() {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        Ok(_) => {
+            outputln!("LAVA_URL must be an HTTP(S) base URL");
+            return Err(LavaFailure::InvalidJob.into());
+        }
         Err(e) => {
             outputln!("LAVA_URL is invalid: {}", e);
             return Err(LavaFailure::InvalidJob.into());
@@ -1285,10 +1034,7 @@ async fn new_job(job: Job) -> Result<impl CancellableJobHandler<LavaUploadableFi
             "cancel" => Ok(JobCancelBehaviour::CancelLava),
             "ignore" => Ok(JobCancelBehaviour::LeaveRunning),
             _ => {
-                outputln!(
-                    "Bad value '{}' for LAVA_CANCELLATION: must be 'ignore' or 'cancel'",
-                    v.value()
-                );
+                outputln!("LAVA_CANCELLATION must be 'ignore' or 'cancel'");
                 Err(())
             }
         })
@@ -1399,523 +1145,4 @@ async fn main() {
         .run(new_job, 64)
         .await
         .expect("Couldn't pick up jobs");
-}
-
-#[cfg(test)]
-mod failure_summary_tests {
-    use super::*;
-
-    #[test]
-    fn classification_and_gitlab_fields() {
-        for (error_type, reason, code) in [
-            (ErrorType::Test, Some(FailureReason::ScriptFailure), Some(1)),
-            (ErrorType::Job, Some(FailureReason::ScriptFailure), Some(2)),
-            (ErrorType::Infrastructure, None, Some(3)),
-            (ErrorType::Canceled, None, None),
-            (ErrorType::Bug, None, None),
-        ] {
-            let mut diagnostic = Diagnostic {
-                error_type: Some(error_type),
-                ..Default::default()
-            };
-            let error: JobError = LavaFailure::from_diagnostic(&diagnostic, true).into();
-            assert_eq!((error.reason, error.exit_code), (reason, code));
-            if error_type == ErrorType::Infrastructure {
-                assert_eq!(
-                    LavaFailure::from_diagnostic(&diagnostic, false),
-                    LavaFailure::Unknown
-                );
-            }
-            diagnostic.failed.record(|| "suite/case".into());
-            assert_eq!(
-                LavaFailure::from_diagnostic(&diagnostic, false),
-                LavaFailure::Test
-            );
-        }
-        let error = JobError::from(LavaFailure::Runner);
-        assert_eq!(
-            (error.reason, error.exit_code),
-            (Some(FailureReason::RunnerSystemFailure), Some(4))
-        );
-    }
-
-    #[test]
-    fn mixed_jobs_only_report_infrastructure_when_all_failures_qualify() {
-        use LavaFailure::*;
-        for (left, right, expected) in [
-            (Infrastructure, Test, Test),
-            (Infrastructure, Unknown, Unknown),
-            (Runner, InvalidJob, InvalidJob),
-            (Infrastructure, Runner, Infrastructure),
-        ] {
-            assert_eq!(left.min(right), expected);
-            assert_eq!(right.min(left), expected);
-        }
-    }
-
-    fn url() -> Url {
-        "https://lava.example.com/scheduler/job/42".parse().unwrap()
-    }
-
-    fn see() -> String {
-        "See https://lava.example.com/scheduler/job/42".to_string()
-    }
-
-    fn summary(
-        id: i64,
-        url: &Url,
-        health: Health,
-        failure_comment: Option<&str>,
-        diagnostic: Option<&Diagnostic>,
-    ) -> Vec<String> {
-        failure_summary(id, url, health, failure_comment, diagnostic, str::to_owned)
-    }
-
-    fn failures(names: &[&str]) -> FailureList {
-        let mut list = FailureList::default();
-        for name in names {
-            list.record(|| (*name).to_owned());
-        }
-        list
-    }
-
-    #[test]
-    fn job_error_wins_over_comment() {
-        let diagnostic = Diagnostic {
-            error_type: Some(ErrorType::Infrastructure),
-            error_msg: Some("matched a bootloader error message: 'File not found' (7)".to_string()),
-            failed_actions: failures(&["lava/uboot-action"]),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(
-                42,
-                &url(),
-                Health::Incomplete,
-                Some("edited later"),
-                Some(&diagnostic)
-            ),
-            [
-                "LAVA job 42 [Infrastructure]: matched a bootloader error message: \
-                 'File not found' (7)"
-                    .to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn comment_is_used_without_job_error() {
-        assert_eq!(
-            summary(
-                42,
-                &url(),
-                Health::Incomplete,
-                Some(" board fell over \n"),
-                Some(&Diagnostic::default())
-            ),
-            [
-                "LAVA job 42 [Incomplete]: board fell over".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn blank_job_errors_allow_comment_and_action_fallbacks() {
-        for msg in ["", " \t\n"] {
-            let diagnostic = Diagnostic {
-                error_type: Some(ErrorType::Infrastructure),
-                error_msg: Some(msg.to_owned()),
-                failed_actions: failures(&["lava/boot"]),
-                ..Default::default()
-            };
-            assert_eq!(
-                summary(
-                    42,
-                    &url(),
-                    Health::Incomplete,
-                    Some("boot failed"),
-                    Some(&diagnostic)
-                ),
-                [
-                    "LAVA job 42 [Infrastructure]: boot failed".to_string(),
-                    "LAVA job 42: 1 failed test case: lava/boot".to_string(),
-                    see()
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn error_type_without_message_is_kept() {
-        let diagnostic = Diagnostic {
-            error_type: Some(ErrorType::Infrastructure),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42 [Infrastructure]: finished with health Incomplete".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn error_type_none_is_not_shown() {
-        let mut diagnostic = Diagnostic {
-            error_type: Some(ErrorType::None),
-            error_msg: Some("something broke".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, None, Some(&diagnostic)),
-            ["LAVA job 42: something broke".to_string(), see()]
-        );
-
-        diagnostic.error_msg = None;
-        assert_eq!(
-            summary(
-                42,
-                &url(),
-                Health::Incomplete,
-                Some("oops"),
-                Some(&diagnostic)
-            ),
-            ["LAVA job 42 [Incomplete]: oops".to_string(), see()]
-        );
-    }
-
-    #[test]
-    fn secrets_are_masked_however_lava_formats_them() {
-        let mask = |text: &str| text.replace("abc def", MASK_PATTERN);
-        for msg in [
-            "abc def",
-            "abc\ndef",
-            "abc  def",
-            "abc \x1b def",
-            "a\x07bc def",
-        ] {
-            let diagnostic = Diagnostic {
-                error_msg: Some(format!("token {msg} rejected")),
-                failed: failures(&[&format!("0_t/{msg}")]),
-                ..Default::default()
-            };
-            assert_eq!(
-                failure_summary(
-                    42,
-                    &url(),
-                    Health::Incomplete,
-                    Some(msg),
-                    Some(&diagnostic),
-                    mask
-                ),
-                [
-                    "LAVA job 42: token [MASKED] rejected".to_string(),
-                    "LAVA job 42: 1 failed test case: 0_t/[MASKED]".to_string(),
-                    see()
-                ],
-                "{msg:?}"
-            );
-            assert_eq!(
-                failure_summary(42, &url(), Health::Incomplete, Some(msg), None, mask),
-                ["LAVA job 42 [Incomplete]: [MASKED]".to_string(), see()],
-                "{msg:?}"
-            );
-        }
-
-        // A secret that spans lines itself is found before the lines are joined.
-        let mask = |text: &str| text.replace("abc\ndef", MASK_PATTERN);
-        assert_eq!(
-            failure_summary(42, &url(), Health::Incomplete, Some("abc\ndef"), None, mask),
-            ["LAVA job 42 [Incomplete]: [MASKED]".to_string(), see()]
-        );
-    }
-
-    #[test]
-    fn long_text_is_cut() {
-        let diagnostic = Diagnostic {
-            error_msg: Some("é".repeat(MAX_TEXT_CHARS + 1)),
-            failed: failures(&[&"n".repeat(MAX_NAME_CHARS + 1), "short"]),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, None, Some(&diagnostic)),
-            [
-                format!("LAVA job 42: {}…", "é".repeat(MAX_TEXT_CHARS)),
-                format!(
-                    "LAVA job 42: 2 failed test cases: {}…, short",
-                    "n".repeat(MAX_NAME_CHARS)
-                ),
-                see()
-            ]
-        );
-
-        let exact = "x".repeat(MAX_TEXT_CHARS);
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, Some(&exact), None)[0],
-            format!("LAVA job 42 [Incomplete]: {exact}")
-        );
-    }
-
-    #[test]
-    fn health_is_the_fallback() {
-        for diagnostic in [None, Some(&Diagnostic::default())] {
-            assert_eq!(
-                summary(42, &url(), Health::Canceled, Some("  "), diagnostic),
-                [
-                    "LAVA job 42 finished with health Canceled".to_string(),
-                    see()
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn failed_tests_of_a_complete_job() {
-        let diagnostic = Diagnostic {
-            failed: failures(&["0_dmesg/emerg"]),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Complete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42: 1 failed test case: 0_dmesg/emerg".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn job_error_and_failed_tests() {
-        let diagnostic = Diagnostic {
-            error_type: Some(ErrorType::Test),
-            error_msg: Some("lava-test-shell timed out".to_string()),
-            failed: failures(&["1_kselftest/a", "1_kselftest/b"]),
-            failed_actions: failures(&["lava/lava-test-shell"]),
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42 [Test]: lava-test-shell timed out".to_string(),
-                "LAVA job 42: 2 failed test cases: 1_kselftest/a, 1_kselftest/b".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn failed_actions_are_the_last_resort() {
-        let mut diagnostic = Diagnostic {
-            failed_actions: failures(&["lava/0_dmesg"]),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Complete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42: 1 failed test case: lava/0_dmesg".to_string(),
-                see()
-            ]
-        );
-
-        diagnostic.failed = failures(&["0_dmesg/warn"]);
-        assert_eq!(
-            summary(42, &url(), Health::Complete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42: 1 failed test case: 0_dmesg/warn".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn complete_job_without_details_does_not_read_as_success() {
-        for diagnostic in [None, Some(&Diagnostic::default())] {
-            assert_eq!(
-                summary(42, &url(), Health::Complete, None, diagnostic),
-                [
-                    "LAVA job 42 completed, but not all of its tests passed".to_string(),
-                    see()
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn lava_text_is_put_on_one_line() {
-        let diagnostic = Diagnostic {
-            error_type: Some(ErrorType::Bug),
-            error_msg: Some("Traceback:\r\n  File \"x.py\"\n\x1b[31mKeyError\x07\n".to_string()),
-            failed: failures(&["0_a/b\nc"]),
-            ..Default::default()
-        };
-        assert_eq!(
-            summary(42, &url(), Health::Incomplete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42 [Bug]: Traceback: File \"x.py\" [31mKeyError".to_string(),
-                "LAVA job 42: 1 failed test case: 0_a/b c".to_string(),
-                see()
-            ]
-        );
-        assert_eq!(
-            summary(
-                42,
-                &url(),
-                Health::Incomplete,
-                Some("line one\nline two"),
-                None
-            ),
-            [
-                "LAVA job 42 [Incomplete]: line one line two".to_string(),
-                see()
-            ]
-        );
-    }
-
-    fn case(definition: &str, name: &str, error_msg: Option<&str>) -> TestCase {
-        TestCase {
-            id: 1,
-            name: name.to_string(),
-            unit: String::new(),
-            result: PassFail::Fail,
-            measurement: None,
-            metadata: Some(lava_api::test::Metadata {
-                definition: definition.to_string(),
-                case: name.to_string(),
-                result: PassFail::Fail,
-                namespace: None,
-                level: None,
-                duration: None,
-                extra: None,
-                error_msg: error_msg.map(str::to_string),
-                error_type: error_msg.map(|_| ErrorType::Infrastructure),
-            }),
-            suite: 1,
-            start_log_line: None,
-            end_log_line: None,
-            test_set: None,
-            logged: chrono::Utc::now(),
-            resource_uri: String::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn results_before_an_error_are_kept() {
-        let cases = futures::stream::iter([
-            Ok(case("lava", "job", Some("boot failed"))),
-            Ok(case("0_dmesg", "emerg", None)),
-            Err(PaginationError::ParseNextError(url::ParseError::EmptyHost)),
-            Ok(case("0_dmesg", "alert", None)),
-        ]);
-        let mut diagnostic = Diagnostic::default();
-        assert!(
-            collect_diagnostic(cases, &mut diagnostic, Duration::ZERO)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            diagnostic,
-            Diagnostic {
-                error_type: Some(ErrorType::Infrastructure),
-                error_msg: Some("boot failed".to_string()),
-                failed: failures(&["0_dmesg/emerg"]),
-                ..Default::default()
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn results_before_a_timeout_are_kept() {
-        let cases = futures::stream::iter([Ok(case("0_dmesg", "emerg", None))])
-            .chain(futures::stream::pending());
-        let mut diagnostic = Diagnostic::default();
-        let collect = collect_diagnostic(cases, &mut diagnostic, Duration::ZERO);
-        assert!(timeout(Duration::from_millis(10), collect).await.is_err());
-        assert_eq!(diagnostic.failed, failures(&["0_dmesg/emerg"]));
-    }
-
-    #[tokio::test]
-    async fn temporary_errors_are_retried() {
-        let error = || Err(PaginationError::RedirectMissing);
-        let cases = futures::stream::iter([
-            Ok(case("0_dmesg", "emerg", None)),
-            error(),
-            error(),
-            error(),
-            Ok(case("0_dmesg", "alert", None)),
-            error(),
-            Ok(case("lava", "job", Some("boot failed"))),
-        ]);
-        let mut diagnostic = Diagnostic::default();
-        assert!(
-            collect_diagnostic(cases, &mut diagnostic, Duration::ZERO)
-                .await
-                .is_ok()
-        );
-        assert_eq!(
-            diagnostic,
-            Diagnostic {
-                error_type: Some(ErrorType::Infrastructure),
-                error_msg: Some("boot failed".to_string()),
-                failed: failures(&["0_dmesg/emerg", "0_dmesg/alert"]),
-                ..Default::default()
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn retries_are_limited() {
-        let cases = futures::stream::iter(
-            std::iter::repeat_with(|| Err(PaginationError::RedirectMissing))
-                .take(MAX_PAGE_RETRIES as usize + 1),
-        )
-        .chain(futures::stream::iter([Ok(case("0_dmesg", "emerg", None))]));
-        let mut diagnostic = Diagnostic::default();
-        assert!(
-            collect_diagnostic(cases, &mut diagnostic, Duration::ZERO)
-                .await
-                .is_err()
-        );
-        assert_eq!(diagnostic, Diagnostic::default());
-    }
-
-    #[tokio::test]
-    async fn unknown_results_are_collected() {
-        let mut unknown = case("0_dmesg", "crit", None);
-        unknown.result = PassFail::Unknown;
-        let mut passed = case("0_dmesg", "alert", None);
-        passed.result = PassFail::Pass;
-        let mut skipped = case("0_dmesg", "warn", None);
-        skipped.result = PassFail::Skip;
-        let cases = futures::stream::iter([Ok(unknown), Ok(passed), Ok(skipped)]);
-        let mut diagnostic = Diagnostic::default();
-        assert!(
-            collect_diagnostic(cases, &mut diagnostic, Duration::ZERO)
-                .await
-                .is_ok()
-        );
-        assert_eq!(
-            summary(42, &url(), Health::Complete, None, Some(&diagnostic)),
-            [
-                "LAVA job 42: 1 failed test case: 0_dmesg/crit (unknown result)".to_string(),
-                see()
-            ]
-        );
-    }
-
-    #[test]
-    fn long_lists_are_cut() {
-        let mut diagnostic = Diagnostic::default();
-        for i in 0..MAX_LISTED_FAILURES + 3 {
-            diagnostic.failed.record(|| format!("t/{i}"));
-        }
-        assert_eq!(diagnostic.failed.names.len(), MAX_LISTED_FAILURES);
-        let summary = summary(42, &url(), Health::Complete, None, Some(&diagnostic));
-        assert_eq!(
-            summary[0],
-            "LAVA job 42: 13 failed test cases: t/0, t/1, t/2, t/3, t/4, t/5, t/6, t/7, t/8, t/9 \
-             and 3 more"
-        );
-    }
 }

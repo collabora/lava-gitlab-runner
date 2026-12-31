@@ -84,61 +84,62 @@ job_name: Automated test submitted from GitLab CI Job {{ job.CI_JOB_ID }}
 
 ## Runner supported commands
 
-The following commands are currently supported in the job scripts:
+Both commands read their input file from the GitLab job's dependencies.
 
-`submit <filename>` - This submits the given filename from the dependencies to
-the lava server and will follow the lava job's log output. The gitlab job will
-fail if the lava job ends in an incomplete state or any other issue occurs
-(e.g. submission failure)
+* `submit <filename>` submits a LAVA definition and follows the first job's
+  log. If the submission creates multiple jobs, the runner waits for them all.
+* `monitor-file <filename>` reads a JSON file such as
+  `{"jobids": [1, 2, 3, 4]}` and reports each job's state without streaming
+  its log.
 
-
-
-
-`monitor-file <filename>` - This monitors the lava job ids in the given filename
-from the dependencies. The job file should be a json file containing a
-dictionary with a "jobids" field which holds an array of ids, e.g.
-`{"jobids": [ 1, 2, 3, 4]}`. As multiple lava jobs can be monitored, the job
-outputs will not be directly logged to the gitlab job log output, only the job
-states are logged. A failed JUnit result or an unsuccessful job health fails the GitLab job.
+Both commands require every job to finish with health `Complete` and no
+failures or errors in its JUnit report. This means `monitor-file` can now
+fail on a test failure even when LAVA reports the job as complete.
 
 ## Failure summary
 
-When a LAVA job fails, the runner ends its output for that job with the reason
-LAVA recorded and a link to the job, for example:
+When a LAVA job fails, the runner prints a short summary in the GitLab trace.
 
 ```
 LAVA job 1234 [Infrastructure]: matched a bootloader error message: 'File not found' (7)
 See https://lava.example.com/scheduler/job/1234
 ```
 
-The text in brackets is the LAVA error type. Failed test cases, and those with
-an unknown result, are listed by name. If LAVA recorded no error, the job's
-failure comment or its health is shown instead. Long texts are cut. Masked
-variables are masked in the summary like in the rest of the log.
+The text in brackets is the LAVA error type. The runner lists up to ten failed
+or unknown test cases. If LAVA recorded no error, the runner uses the failure
+comment or job health. It shortens long messages and masks CI secrets.
 
-The runner spends at most 60 seconds reading the test results of a failed job.
-For a job with a very large number of test results that may not be enough to
-read them all; the summary then says it may be incomplete and can lack the
-LAVA error or some of the failed test cases. The test results are not read for
-a job that was cancelled, or once the GitLab job is cancelled. The link to the
-job is always shown.
+The runner allows up to 60 seconds per job to read the test cases after it
+gets a request permit. It reports partial results if a page fails or time runs
+out. It skips this lookup for cancelled LAVA jobs and stops it if GitLab
+cancels the job.
 
 ## GitLab failure codes
 
 | Exit code | GitLab failure reason | Cause |
 | --- | --- | --- |
-| 1 | `script_failure` | Failed JUnit result, failed test case, or LAVA error type `Test` |
-| 2 | `script_failure` | Invalid runner command, job configuration, missing input file, or LAVA error type `Job` |
-| 3 | Omitted | LAVA error type `Infrastructure` with complete diagnostics |
-| 4 | `runner_system_failure` | Runner setup or connectivity failure, failed artifact or JUnit retrieval, or HTTP 5xx on submission |
-| Omitted | Omitted | Canceled LAVA job, unclassified result, or indeterminate submission reply |
+| 1 | `script_failure` | Failed JUnit report, failed or unknown test case, or LAVA error type `Test` |
+| 2 | `script_failure` | Invalid command, configuration or job definition, missing input file, or LAVA error type `Job` |
+| 3 | Omitted | LAVA error type `Infrastructure` with complete diagnostics and no failed tests |
+| 4 | `runner_system_failure` | Runner setup or input artifact retrieval failure |
+| 4 | `runner_external_dependency_failure` | Connection failure or HTTP 5xx during submission, or failure to retrieve JUnit results |
+| Omitted | Omitted | Cancelled or missing LAVA job, indeterminate submission, or other unclassified failure |
 
-LAVA sometimes reports a download failure as `Job`. It keeps code 2. For mixed
-IDs, a test failure takes precedence, followed by invalid input and unknown
-failures. Codes 3 and 4 together yield code 3.
+If GitLab does not advertise `runner_external_dependency_failure`, the runner
+sends `runner_system_failure` with the same exit code. Existing `retry:when`
+rules can match these reasons.
 
-On `submit`, `retry: {max: 1, exit_codes: [3, 4]}` retries the whole script
-and can schedule a fresh LAVA job. Retrying `monitor-file` reads the same IDs.
+LAVA can classify a download error as `Job`, which gives code 2. Some
+`Infrastructure` errors persist across retries, so code 3 leaves the reason
+unset. A partial lookup alone cannot establish an infrastructure failure.
+
+For several failed IDs, the runner prints every failure and sends GitLab one
+result. Test failures take precedence, followed by invalid inputs, unclassified
+failures, infrastructure failures and finally code 4.
+
+A project can opt into retries with `retry: {max: 1, exit_codes: [3, 4]}`.
+GitLab retries the entire script, so `submit` may create duplicate LAVA jobs.
+Retrying `monitor-file` only checks the same IDs again.
 
 ## Runner artifacts
 
@@ -166,7 +167,7 @@ lava submission:
 ```
 
 To monitor a set of jobs and retrieve their log files the following snippet can
-be used.The referred `tests.json` should be a file available in one of the
+be used. The referred `tests.json` should be a file available in one of the
 artifacts from the job's dependencies.
 
 ```
@@ -176,7 +177,7 @@ lava submission:
   tags:
     - lava-runner
   script:
-    - monitor-files test.json
+    - monitor-file tests.json
   artifacts:
     when: always
     paths:
