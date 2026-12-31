@@ -1039,7 +1039,7 @@ dependencies = [
 [[package]]
 name = "gitlab-runner"
 version = "0.4.0"
-source = "git+https://github.com/nuclearcat/gitlab-runner-rs.git?rev=5f76ccad2ebe3e96b804ecd9a6107f7bb993e0c4#5f76ccad2ebe3e96b804ecd9a6107f7bb993e0c4"
+source = "git+https://github.com/nuclearcat/gitlab-runner-rs.git?rev=87cc9c43550a3b2d29f580d66cb9be3783d23875#87cc9c43550a3b2d29f580d66cb9be3783d23875"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1071,7 +1071,7 @@ dependencies = [
 [[package]]
 name = "gitlab-runner-mock"
 version = "0.4.0"
-source = "git+https://github.com/nuclearcat/gitlab-runner-rs.git?rev=5f76ccad2ebe3e96b804ecd9a6107f7bb993e0c4#5f76ccad2ebe3e96b804ecd9a6107f7bb993e0c4"
+source = "git+https://github.com/nuclearcat/gitlab-runner-rs.git?rev=87cc9c43550a3b2d29f580d66cb9be3783d23875#87cc9c43550a3b2d29f580d66cb9be3783d23875"
 dependencies = [
  "futures",
  "http",
